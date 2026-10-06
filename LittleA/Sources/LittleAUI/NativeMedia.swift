@@ -33,9 +33,11 @@ final class NativeMedia {
     private final class VideoAsset {
         let asset: AVURLAsset
         let generator: AVAssetImageGenerator
+        let duration: Double
 
-        init(url: URL) {
-            asset = AVURLAsset(url: url)
+        init(asset: AVURLAsset, duration: Double) {
+            self.asset = asset
+            self.duration = duration
             generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.requestedTimeToleranceBefore = .zero
@@ -91,6 +93,7 @@ final class NativeMedia {
     private var audioSessionActive = false
     private var audioSessionActivationPending = false
     private var audioPlayersPreparing: Set<ObjectIdentifier> = []
+    private var disposed = false
 
     init(engine: LittleAEngine, fps: Double) throws {
         guard fps.isFinite, fps > 0 else {
@@ -114,6 +117,16 @@ final class NativeMedia {
     }
 
     deinit {
+        cleanup()
+    }
+
+    func dispose() {
+        cleanup()
+    }
+
+    private func cleanup() {
+        guard !disposed else { return }
+        disposed = true
         for player in cuePlayers.values { player.stop() }
         for voice in plainSoundVoices { voice.player.stop() }
         for voice in soundVoices { voice.stop() }
@@ -217,7 +230,8 @@ final class NativeMedia {
         }
     }
 
-    func prepareVideoFrames(width: UInt32, height: UInt32) throws {
+    func prepareVideoFrames(width: UInt32, height: UInt32) async throws {
+        guard !disposed else { throw MediaError(message: "The media host is disposed.") }
         let requests = try engine.prepareVideoFrames(width: width, height: height, fit: .contain)
         var audible = Set<UInt32>()
         do {
@@ -225,8 +239,8 @@ final class NativeMedia {
                 guard request.sourceTime.isFinite, request.sourceTime >= 0 else {
                     throw MediaError(message: "Video '\(request.source)' has an invalid source time.")
                 }
-                let video = try videoAsset(source: request.source)
-                let duration = video.asset.duration.seconds
+                let video = try await videoAsset(source: request.source)
+                let duration = video.duration
                 let seconds = duration.isFinite && duration > 0
                     ? min(Double(request.sourceTime), max(0, duration - 1 / 60_000.0))
                     : Double(request.sourceTime)
@@ -478,7 +492,8 @@ final class NativeMedia {
         return data
     }
 
-    private func videoAsset(source: String) throws -> VideoAsset {
+    private func videoAsset(source: String) async throws -> VideoAsset {
+        guard !disposed else { throw MediaError(message: "The media host is disposed.") }
         if let cached = videoAssets[source] { return cached }
         let data = try assetData(source)
         try FileManager.default.createDirectory(at: videoDirectory, withIntermediateDirectories: true)
@@ -487,10 +502,16 @@ final class NativeMedia {
             && !sourceExtension.isEmpty && sourceExtension.count <= 10 ? sourceExtension : "mov"
         let url = videoDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(safeExtension)
         try data.write(to: url, options: .atomic)
-        let video = VideoAsset(url: url)
-        guard video.asset.isPlayable, !video.asset.tracks(withMediaType: .video).isEmpty else {
+        let asset = AVURLAsset(url: url)
+        async let isPlayable = asset.load(.isPlayable)
+        async let videoTracks = asset.loadTracks(withMediaType: .video)
+        async let duration = asset.load(.duration)
+        guard try await isPlayable, !(try await videoTracks).isEmpty else {
             throw MediaError(message: "Video '\(source)' is not supported by this device.")
         }
+        let durationSeconds = try await duration.seconds
+        guard !disposed else { throw MediaError(message: "The media host is disposed.") }
+        let video = VideoAsset(asset: asset, duration: durationSeconds)
         videoAssets[source] = video
         return video
     }
@@ -532,8 +553,9 @@ final class NativeMedia {
         if !currentTime.isFinite || abs(currentTime - Double(request.sourceTime)) > 0.1 {
             voice.seek(to: request.sourceTime)
         }
-        let duration = video.asset.duration.seconds
-        if duration.isFinite && Double(request.sourceTime) >= duration { voice.isAdvancing = false }
+        if video.duration.isFinite && Double(request.sourceTime) >= video.duration {
+            voice.isAdvancing = false
+        }
         if isPaused || !voice.isAdvancing {
             voice.player.pause()
         } else {

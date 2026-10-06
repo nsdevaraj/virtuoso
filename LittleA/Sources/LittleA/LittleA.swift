@@ -156,18 +156,15 @@ public struct LittleASemanticNode: Sendable, Equatable {
 
 public final class LittleADrainedEvent {
     public let name: String
+    private let properties: [String: String]
 
-    private let engine: LittleAEngine
-    private let index: UInt32
-
-    fileprivate init(engine: LittleAEngine, index: UInt32, name: String) {
-        self.engine = engine
-        self.index = index
+    fileprivate init(name: String, properties: [String: String]) {
         self.name = name
+        self.properties = properties
     }
 
     public func property(_ key: String) throws -> String? {
-        try engine.drainedEventProperty(at: index, key: key)
+        properties[key]
     }
 }
 
@@ -328,6 +325,15 @@ public final class LittleAEngine {
     public var reducedMotionEnabled: Bool { littlea_reduced_motion(rawHandle) == 1 }
     public var audioSignature: UInt64 { littlea_audio_signature(rawHandle) }
 
+    public func resize(width: UInt32, height: UInt32) throws {
+        guard width > 0, height > 0, width <= 4096, height <= 4096,
+              UInt64(width) * UInt64(height) <= 4_000_000 else {
+            throw LittleAError.apiFailure("Render dimensions must be positive and at most 4 megapixels")
+        }
+        littlea_resize(rawHandle, Float(width), Float(height))
+        if let message = try scriptError() { throw LittleAError.apiFailure(message) }
+    }
+
     public func tick(deltaSeconds: Float) {
         littlea_tick(rawHandle, deltaSeconds)
     }
@@ -379,7 +385,7 @@ public final class LittleAEngine {
     public func sceneNames() throws -> [String] {
         try (0..<littlea_scene_count(rawHandle)).map { index in
             guard let name = try sceneName(at: index) else {
-                throw LittleAError.apiFailure("littlea_scene_name(\(index))")
+                    throw LittleAError.apiFailure("littlea_scene_name(\(index))")
             }
             return name
         }
@@ -530,8 +536,11 @@ public final class LittleAEngine {
         alignX: Float = 0,
         alignY: Float = 0
     ) -> Data? {
-        let len = Int(width) * Int(height) * 4
-        guard len > 0 else {
+        // The C ABI re-checks the same arithmetic and returns 0 for oversized
+        // surfaces; Swift must reach it without trapping on signed overflow.
+        let (pixels, pixelOverflow) = Int(width).multipliedReportingOverflow(by: Int(height))
+        let (len, byteOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, len > 0 else {
             return nil
         }
         var data = Data(count: len)
@@ -571,6 +580,11 @@ public final class LittleAEngine {
 
     public func pointerCancel() {
         littlea_pointer_cancel(rawHandle)
+    }
+
+    @discardableResult
+    public func touch(id: Int32, x: Float, y: Float, pressed: Bool) -> Bool {
+        littlea_touch(rawHandle, id, x, y, pressed ? 1 : 0) == 1
     }
 
     /// Browser-style key name, e.g. "ArrowUp", "w", or " ". Does not insert text.
@@ -773,7 +787,17 @@ public final class LittleAEngine {
             }) else {
                 throw LittleAError.apiFailure("littlea_event_name(\(index))")
             }
-            return LittleADrainedEvent(engine: self, index: index, name: name)
+            let propertyCount = littlea_event_property_count(rawHandle, index)
+            var properties: [String: String] = [:]
+            for propertyIndex in 0..<propertyCount {
+                guard let key = try readOptionalString(api: "littlea_event_property_key", body: { out, outLen in
+                    littlea_event_property_key(rawHandle, index, propertyIndex, out, outLen)
+                }), let value = try drainedEventProperty(at: index, key: key) else {
+                        throw LittleAError.apiFailure("littlea_event_property(\(index))")
+                }
+                properties[key] = value
+            }
+            return LittleADrainedEvent(name: name, properties: properties)
         }
     }
 

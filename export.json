@@ -1,11 +1,11 @@
 {
-  "appId": "com.devois.VirtuosoApp",
-  "appName": "Virtuoso",
+  "appId": "com.devois.SwagApp",
+  "appName": "Swag",
   "scene": {
     "width": 1600,
     "height": 900,
     "fps": 60
   },
-  "bundleSha256": "fb6cd97c0c45fe055c4f693efe573eaed46b3c5a8385e8cfcffa34722a52acfb",
+  "bundleSha256": "6ee281f6402bb74140bb48f6851fd4f5ac644528b2fde8407b352772f20a6159",
   "sdkRuntime": "rebuilt"
 }

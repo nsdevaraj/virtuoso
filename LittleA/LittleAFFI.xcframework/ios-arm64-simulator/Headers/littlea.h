@@ -360,6 +360,13 @@ void littlea_pointer_cancel(Engine *engine);
 int32_t littlea_key_down(Engine *engine, const uint8_t *key, size_t key_len);
 int32_t littlea_key_up(Engine *engine, const uint8_t *key, size_t key_len);
 
+/* Independent touch contact for scripts that export
+ * onTouch(int32_t id, float x, float y, int32_t pressed). IDs are nonnegative
+ * and stable until release; at most 32 may be active. Coordinates must be
+ * finite and bounded to 1e6. Returns 1 when accepted, including scripts
+ * without an onTouch export. */
+int32_t littlea_touch(Engine *engine, int32_t id, float x, float y, int32_t pressed);
+
 /* Global-timeline playhead control (mirrors the Web Player). */
 void littlea_play(Engine *engine);
 void littlea_stop(Engine *engine);
@@ -668,6 +675,14 @@ uint32_t littlea_drain_events(Engine *engine);
  * written, the full length if out is NULL, or -1 if index is out of range. */
 int32_t littlea_event_name(const Engine *engine, uint32_t index,
                            uint8_t *out, size_t out_len);
+/* Return the number of properties on a drained event, or 0 for an invalid
+ * event index. */
+uint32_t littlea_event_property_count(const Engine *engine, uint32_t index);
+/* Copy a drained event property key by ordinal; same sizing convention as
+ * littlea_event_name, or -1 for an invalid event/property index. */
+int32_t littlea_event_property_key(const Engine *engine, uint32_t index,
+                                   uint32_t property_index,
+                                   uint8_t *out, size_t out_len);
 /* Copy drained event `index`'s property `key`, same convention as above;
  * -1 when the index or key is unknown. */
 int32_t littlea_event_property(const Engine *engine, uint32_t index,
@@ -719,7 +734,9 @@ int32_t littlea_data_path_kind(const Engine *engine, uint32_t index);
 uint32_t littlea_audio_event_count(const Engine *engine);
 /* Cue start frame (0 if index is out of range). */
 uint32_t littlea_audio_event_frame(const Engine *engine, uint32_t index);
-/* Cue gain multiplier (NaN if index is out of range). */
+/* Cue gain multiplier (NaN if index is out of range, or if the cue's gain
+ * moves over time: duration, fades or <mx:GainKey>s cannot be expressed as a
+ * constant, so a host must refuse that cue rather than play it flat). */
 float littlea_audio_event_gain(const Engine *engine, uint32_t index);
 /* 1 if the clip loops, 0 one-shot, -1 if index is out of range. */
 int32_t littlea_audio_event_looping(const Engine *engine, uint32_t index);

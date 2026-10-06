@@ -17,6 +17,7 @@ final class PianoViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.914, green: 0.933, blue: 0.961, alpha: 1)
+        piano.resizesToViewBounds = true
         piano.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(piano)
         let safe = view.safeAreaLayoutGuide
@@ -62,22 +63,27 @@ final class PianoViewController: UIViewController {
                     self.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 } else if event.name == "openLessonConverter" {
                     self.openLessonConverter()
+                } else if event.name == "copyRecordedLesson" {
+                    self.copyRecordedLesson()
                 }
             }
         }
-        do {
-            guard let lab = Bundle.main.url(forResource: "game", withExtension: "lab", subdirectory: "Game"),
-                  let config = Bundle.main.url(forResource: "game", withExtension: "json", subdirectory: "Game") else {
-                throw LittleAError.apiFailure("The piano bundle is missing. Re-export the iOS app.")
-            }
-            let settings = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: config))
-            try piano.load(bundleData: Data(contentsOf: lab), framesPerSecond: settings.fps)
-        } catch { showError(error) }
+        Task { @MainActor in
+            do {
+                guard let lab = Bundle.main.url(forResource: "game", withExtension: "lab", subdirectory: "Game"),
+                      let config = Bundle.main.url(forResource: "game", withExtension: "json", subdirectory: "Game") else {
+                    throw LittleAError.apiFailure("The piano bundle is missing. Re-export the iOS app.")
+                }
+                let settings = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: config))
+                try await piano.load(bundleData: Data(contentsOf: lab), framesPerSecond: settings.fps)
+                if view.window != nil && !failed { resume() }
+            } catch { showError(error) }
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !failed { resume() }
+        if !failed, piano.engine != nil { resume() }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -93,6 +99,11 @@ final class PianoViewController: UIViewController {
         UIApplication.shared.open(url)
     }
 
+    private func copyRecordedLesson() {
+        guard let lesson = try? piano.engine?.dataText(path: "recording.lesson"), !lesson.isEmpty else { return }
+        UIPasteboard.general.string = lesson
+    }
+
     @objc private func resume() {
         do {
             try piano.play()
@@ -106,7 +117,7 @@ final class PianoViewController: UIViewController {
         resumeButton.isHidden = true
         errorLabel.text = "Unable to play piano: \(error.localizedDescription)"
         errorLabel.isHidden = false
-        NSLog("[Virtuoso] %@", String(describing: error))
+        NSLog("[Swag] %@", String(describing: error))
         UIAccessibility.post(notification: .announcement, argument: errorLabel.text)
     }
 }

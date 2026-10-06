@@ -9,9 +9,9 @@ adds a main-thread UIKit view, authored-rate clock, AVFoundation media, touch,
 native IME/selection editing, and semantic accessibility elements.
 
 Use `import LittleAUI`, create `LittleAView(frame:)`, then
-`try view.load(bundleData: data, framesPerSecond: authoredFPS)` and
+`try await view.load(bundleData: data, framesPerSecond: authoredFPS)` and
 `try view.play()`. Mutate typed data through `view.engine` and call
-`try view.refresh()` for immediate paused presentation. Removal, backgrounding
+`try await view.refresh()` for immediate paused presentation. Removal, backgrounding
 and interruptions pause playback and cancel held input; explicitly play to resume.
 Call `view.dispose()` to release its scene, media, and display link.
 

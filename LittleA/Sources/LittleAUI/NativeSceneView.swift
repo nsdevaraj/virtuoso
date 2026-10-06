@@ -2,12 +2,19 @@ import UIKit
 import LittleA
 
 final class NativeSceneView: UIView {
+    private struct TouchContact {
+        let touch: UITouch
+        let id: Int32
+    }
+
     weak var engine: LittleAEngine?
     var sceneSize = CGSize(width: 1, height: 1)
     var onInteraction: (() -> Void)?
     var onError: ((Error) -> Void)?
     var inputEnabled = false
     private var activeTouch: UITouch?
+    private var contacts: [ObjectIdentifier: TouchContact] = [:]
+    private var nextTouchID: Int32 = 0
     private var semanticSnapshot: [LittleASemanticNode] = []
     private var semanticBounds = CGRect.zero
     private var semanticElements: [UInt32: SceneAccessibilityElement] = [:]
@@ -29,6 +36,7 @@ final class NativeSceneView: UIView {
         layer.contentsGravity = .resize
         backgroundColor = .clear
         isAccessibilityElement = false
+        isMultipleTouchEnabled = true
         addSubview(textInput)
         textInput.onInteraction = { [weak self] in self?.onInteraction?() }
         textInput.onError = { [weak self] error in self?.report(error) }
@@ -52,7 +60,7 @@ final class NativeSceneView: UIView {
         CATransaction.setDisableActions(true)
         layer.contents = image
         CATransaction.commit()
-        try updateAccessibility()
+        try refreshAccessibility()
     }
 
     func clear() {
@@ -69,6 +77,10 @@ final class NativeSceneView: UIView {
     func releaseInput() {
         engine?.pointerCancel()
         activeTouch = nil
+        for contact in contacts.values {
+            _ = engine?.touch(id: contact.id, x: 0, y: 0, pressed: false)
+        }
+        contacts.removeAll()
         do {
             try textInput.cancelComposition()
             try engine?.focusText(id: nil)
@@ -77,32 +89,117 @@ final class NativeSceneView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard inputEnabled, activeTouch == nil, let touch = touches.first,
-              viewport.contentRect.contains(touch.location(in: self)) else { return }
+        guard inputEnabled else { return }
+        for touch in touches where viewport.contentRect.contains(touch.location(in: self)) {
+            updateContact(touch, pressed: true)
+        }
+        guard let touch = touches.first(where: { contacts[ObjectIdentifier($0)] != nil }) else { return }
+        if let active = activeTouch {
+            // A genuinely live second finger is ignored, so the first keeps
+            // the pointer. A tracked touch UIKit already finished — or handed
+            // back recycled as this very sequence — is dropped instead of
+            // rejecting the new one, since holding it would wedge every later
+            // touch (the scene would stop responding entirely).
+            guard active.phase == .ended || active.phase == .cancelled || active === touch else {
+                onInteraction?()
+                return
+            }
+            engine?.pointerCancel()
+            releaseContact(active)
+            activeTouch = nil
+        }
         activeTouch = touch
         activate(viewport.scenePoint(touch.location(in: self)), release: false)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activeTouch, touches.contains(touch) else { return }
-        let point = viewport.scenePoint(touch.location(in: self))
-        _ = engine?.pointerDrag(x: Float(point.x), y: Float(point.y))
-        onInteraction?()
+        var hasContact = false
+        for touch in touches where contacts[ObjectIdentifier(touch)] != nil {
+            updateContact(touch, pressed: true)
+            hasContact = true
+        }
+        if let touch = trackedTouch(in: touches) {
+            let point = viewport.scenePoint(touch.location(in: self))
+            _ = engine?.pointerDrag(x: Float(point.x), y: Float(point.y))
+        }
+        if hasContact { onInteraction?() }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activeTouch, touches.contains(touch) else { return }
-        let point = viewport.scenePoint(touch.location(in: self))
-        _ = engine?.pointerDrag(x: Float(point.x), y: Float(point.y))
-        engine?.pointerUp()
-        activeTouch = nil
-        onInteraction?()
+        var primary: UITouch?
+        var hasContact = false
+        for touch in touches {
+            if contacts[ObjectIdentifier(touch)] != nil {
+                releaseContact(touch)
+                hasContact = true
+            }
+            if activeTouch === touch { primary = touch }
+        }
+        if let touch = primary {
+            let point = viewport.scenePoint(touch.location(in: self))
+            _ = engine?.pointerDrag(x: Float(point.x), y: Float(point.y))
+            engine?.pointerUp()
+            activeTouch = nil
+        }
+        if hasContact || primary != nil { onInteraction?() }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activeTouch, touches.contains(touch) else { return }
-        releaseInput()
-        onInteraction?()
+        var cancelledPrimary = false
+        var hasContact = false
+        for touch in touches {
+            if contacts[ObjectIdentifier(touch)] != nil {
+                releaseContact(touch)
+                hasContact = true
+            }
+            if activeTouch === touch { cancelledPrimary = true }
+        }
+        if cancelledPrimary {
+            engine?.pointerCancel()
+            activeTouch = nil
+            do {
+                try textInput.cancelComposition()
+                try engine?.focusText(id: nil)
+            } catch { report(error) }
+            textInput.dismiss()
+        }
+        if hasContact { onInteraction?() }
+    }
+
+    /// The tracked touch when this event carries it, releasing a tracked
+    /// touch that UIKit has already finished elsewhere. A sequence whose end
+    /// never reached this view would otherwise keep `activeTouch` set — and a
+    /// held pointer leaves the scene's own input latched down as well.
+    private func trackedTouch(in touches: Set<UITouch>) -> UITouch? {
+        guard let touch = activeTouch else { return nil }
+        if touches.contains(touch) { return touch }
+        if touch.phase == .ended || touch.phase == .cancelled {
+            engine?.pointerCancel()
+            releaseContact(touch)
+            activeTouch = nil
+        }
+        return nil
+    }
+
+    private func updateContact(_ touch: UITouch, pressed: Bool) {
+        let key = ObjectIdentifier(touch)
+        let contact: TouchContact
+        if let existing = contacts[key] {
+            contact = existing
+        } else {
+            guard pressed, contacts.count < 32 else { return }
+            let id = nextTouchID
+            nextTouchID = nextTouchID == Int32.max ? 0 : nextTouchID + 1
+            contact = TouchContact(touch: touch, id: id)
+            contacts[key] = contact
+        }
+        let point = viewport.scenePoint(touch.location(in: self))
+        _ = engine?.touch(id: contact.id, x: Float(point.x), y: Float(point.y), pressed: pressed)
+        if !pressed { contacts.removeValue(forKey: key) }
+    }
+
+    private func releaseContact(_ touch: UITouch) {
+        updateContact(touch, pressed: false)
     }
 
     func activate(_ point: CGPoint, release: Bool = true) {
@@ -139,7 +236,7 @@ final class NativeSceneView: UIView {
         if let onError { onError(error) } else { NSLog("[LittleA] %@", error.localizedDescription) }
     }
 
-    private func updateAccessibility() throws {
+    func refreshAccessibility() throws {
         guard let engine else { return }
         let nodes = try engine.semanticNodes()
         if inputEnabled, let state = try engine.textInputState() {

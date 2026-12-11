@@ -14,6 +14,7 @@ public enum LittleAError: Error, Equatable {
     case apiFailure(String)
     case invalidUTF8(String)
     case shortRead(api: String, expected: Int, actual: Int)
+    case handleRefused(String)
 }
 
 extension LittleAError: LocalizedError {
@@ -31,6 +32,8 @@ extension LittleAError: LocalizedError {
             return "\(api) returned invalid UTF-8."
         case .shortRead(let api, let expected, let actual):
             return "\(api) returned \(actual) bytes; expected \(expected)."
+        case .handleRefused(let message):
+            return message
         }
     }
 }
@@ -45,18 +48,46 @@ public enum LittleAFit: String, CaseIterable, Sendable {
     case scaleDown = "scale-down"
 }
 
+#if canImport(CoreGraphics)
+/// How to read a `littlea_render_rgba` buffer as a `CGImage` — the alpha
+/// reading that function's own contract states, spelled nowhere else.
+/// `ios/test/native.test.mjs` fails any Swift file that presents a frame
+/// another way; `NativeSceneView` and the scene browser used to disagree
+/// (S13-06).
+public let littleAFrameBitmapInfo = CGBitmapInfo(rawValue:
+    CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+#endif
+
 public enum LittleAAssetKind: Int32, Sendable {
+    case unknown = -1
     case image = 0
     case video = 1
     case audio = 2
     case font = 3
+    case lut = 4
+    case pose = 5
+
+    public init(ffiValue: Int32) {
+        self = Self(rawValue: ffiValue) ?? .unknown
+    }
 }
 
 public enum LittleADataKind: Int32, Sendable {
+    /// A kind this build does not know. Enumerating one must not fail the
+    /// whole list: a host built against an older SDK still has to reach the
+    /// paths it does understand (CQ82).
+    case unknown = -1
     case number = 0
     case text = 1
     case boolean = 2
     case color = 3
+    case enumeration = 4
+    case image = 5
+    case trigger = 6
+
+    public init(ffiValue: Int32) {
+        self = Self(rawValue: ffiValue) ?? .unknown
+    }
 }
 
 public enum LittleAAudioEventKind: Int32, Sendable {
@@ -77,6 +108,35 @@ public enum LittleASemanticRole: Int32, Sendable {
     case tabList = 9
     case image = 10
     case group = 11
+    case dialog = 12
+    case scrollArea = 13
+}
+
+/// The axis a scroll gesture moves along. The C ABI carries it in the action
+/// code, not the operand, because the operand is the distance.
+public enum LittleAScrollDirection: Sendable {
+    case up, down, left, right
+
+    /// The axis a host's "next"/"previous" swipe takes. Reading order is
+    /// vertical when the pane can go that way and horizontal otherwise, so a
+    /// pane that scrolls one way pages along the axis it has rather than
+    /// answering a swipe it is going to refuse. `nil` means the announced axes
+    /// offer nothing to page along, and the gesture should not be offered.
+    public static func readingOrder(forward: Bool, vertical: Bool, horizontal: Bool) -> LittleAScrollDirection? {
+        if vertical { return forward ? .down : .up }
+        if horizontal { return forward ? .right : .left }
+        return nil
+    }
+
+    /// Whether a pane that announced these axes can go this way. A host that
+    /// offers a swipe the engine will refuse moves the reader's place in the
+    /// content without moving the content.
+    public func isScrollable(vertical: Bool, horizontal: Bool) -> Bool {
+        switch self {
+        case .up, .down: return vertical
+        case .left, .right: return horizontal
+        }
+    }
 }
 
 public enum LittleASemanticState: Sendable, Equatable {
@@ -85,12 +145,19 @@ public enum LittleASemanticState: Sendable, Equatable {
     case range(value: Float, min: Float, max: Float)
     case text
     case choice(selected: Int, count: Int, expanded: Bool)
+    /// Which axes a pane actually scrolls. VoiceOver offers a swipe in every
+    /// direction, so the element has to decide before the gesture arrives
+    /// whether the pane can honour it.
+    case scroll(vertical: Bool, horizontal: Bool)
 }
 
 public enum LittleASemanticAction: Sendable, Equatable {
     case focus, activate, increment, decrement
     case setValue(Float)
     case selectIndex(Int32)
+    case dismiss
+    /// `0` means one page: the pane measures its own viewport.
+    case scroll(LittleAScrollDirection, Float)
 }
 
 public struct LittleATextInputState: Sendable {
@@ -132,6 +199,77 @@ public struct LittleAVideoFrameRequest: Sendable, Equatable {
     public let isMuted: Bool
 }
 
+/// The host-neutral projection of one authored `<mx:WebFrame>`.
+public struct LittleAWebFrame: Codable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let src: String
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public let zoom: Double
+    public let devTools: Bool
+    public let transparent: Bool
+    public let userAgent: String
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, src, x, y, width, height, zoom, transparent, message
+        case devTools = "dev_tools"
+        case userAgent = "user_agent"
+    }
+}
+
+/// One playback lifecycle report taken by `pollPlayerEvent()`.
+public enum LittleAPlayerEvent: Int32, Sendable {
+    case load = 0
+    case loadError = 1
+    case play = 2
+    case pause = 3
+    case stop = 4
+    case loop = 5
+    case complete = 6
+}
+
+public enum LittleAComposeStatus: String, Sendable {
+    case applied
+    case empty
+    case malformed
+    case unknownNode = "unknown_node"
+    case unknownParent = "unknown_parent"
+    case indexOutOfRange = "index_out_of_range"
+    case conflicting
+    case cycle
+}
+
+public struct LittleAComposeResult: Sendable {
+    public let status: LittleAComposeStatus
+    public let error: String?
+}
+
+/// What a state machine did, as reported by `machineReports()`. A consumed
+/// input leaves no other trace, so `inputFired` is observable only here.
+public enum LittleAMachineReportKind: Int32, Sendable {
+    case stateEntered = 0
+    case stateExited = 1
+    case transitioned = 2
+    case inputFired = 3
+    case layerStopped = 4
+    case blendCompleted = 5
+}
+
+public struct LittleAMachineReport: Sendable, Equatable {
+    public let kind: LittleAMachineReportKind
+    /// The state-machine layer; `nil` for an `inputFired` report.
+    public let layer: Int?
+    /// The state for enter/exit and blend-completed, the *destination* for a
+    /// transition, the input for a fired trigger, empty for a stopped layer.
+    public let name: String
+    /// The origin state of a transitioned report; `nil` for every other kind.
+    public let origin: String?
+}
+
 public struct LittleASemanticNode: Sendable, Equatable {
     #if canImport(CoreGraphics)
     public typealias Bounds = CGRect
@@ -144,12 +282,17 @@ public struct LittleASemanticNode: Sendable, Equatable {
     public let label: String
     public let text: String?
     public let state: LittleASemanticState
+    /// The caption of each option of a `.choice` element, in index order, and
+    /// empty for every other state. A choice widget without an authored
+    /// `ariaLabel` has an empty `label`, so these are what a reader can name.
+    /// Kept beside `state` so code that matches `.choice` keeps compiling.
+    public let choiceLabels: [String]
     public let bounds: Bounds
 
     #if !canImport(CoreGraphics)
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.handle == rhs.handle && lhs.role == rhs.role && lhs.label == rhs.label && lhs.text == rhs.text
-            && lhs.state == rhs.state && lhs.bounds == rhs.bounds
+            && lhs.state == rhs.state && lhs.choiceLabels == rhs.choiceLabels && lhs.bounds == rhs.bounds
     }
     #endif
 }
@@ -169,8 +312,10 @@ public final class LittleADrainedEvent {
 }
 
 /// An owned C handle to shared global data. Clone aliases; fork isolates.
-/// Create, use and release every alias and attached engine on the same thread.
-/// ARC releases only the handle; `dispose()` explicitly invalidates shared data.
+/// Create, use and release every alias and attached engine on the same thread:
+/// the C ABI refuses a handle anywhere else, and `LittleAEngine.lastHandleError()`
+/// says so. ARC releases only the handle; `dispose()` explicitly invalidates
+/// shared data, and `close()` ends this handle and reports what the ABI said.
 public final class LittleAGlobalDataScope {
     /// Borrowed pointer. Do not free it separately from this Swift object.
     public let rawHandle: OpaquePointer
@@ -186,8 +331,32 @@ public final class LittleAGlobalDataScope {
         self.rawHandle = ownedHandle
     }
 
-    deinit {
+    private var isClosed = false
+
+    /// Ends this handle on the calling thread and says what the C ABI answered.
+    /// Aliases and attached engines keep the shared data; only `dispose()`
+    /// invalidates it. A handle made on another thread is refused there and stays
+    /// live, so this throws with the reason and the creating thread can close it
+    /// again. Closing a scope that is already closed is harmless.
+    public func close() throws {
+        guard !isClosed else { return }
+        // See `LittleAEngine.close`: the free itself writes this thread's refusal,
+        // so the answer below belongs to this call.
         littlea_global_scope_free(rawHandle)
+        guard let reason = try LittleAEngine.lastHandleError() else {
+            isClosed = true
+            return
+        }
+        throw LittleAError.handleRefused(reason)
+    }
+
+    deinit {
+        guard !isClosed else { return }
+        littlea_global_scope_free(rawHandle)
+        let reason = (try? LittleAEngine.lastHandleError()) ?? nil
+        if let reason {
+            NSLog("LittleA could not release a global data scope on this thread: %@", reason)
+        }
     }
 
     public var isDisposed: Bool { littlea_global_scope_is_disposed(rawHandle) == 1 }
@@ -260,6 +429,17 @@ public final class LittleAEngine {
         }
     }
 
+    /// Why the last call on this thread refused the handle it was given: it was
+    /// already released, it was used off the thread that created it, or it was
+    /// called from inside its own asset resolver. The C ABI holds every handle
+    /// to those rules, so this binding does not check them again. `nil` when
+    /// the last handle was accepted.
+    public static func lastHandleError() throws -> String? {
+        try readString(api: "littlea_last_handle_error") { out, outLen in
+            littlea_last_handle_error(out, outLen)
+        }
+    }
+
     public let rawHandle: OpaquePointer
     private var cachedDataKinds: [String: LittleADataKind]?
 
@@ -314,12 +494,93 @@ public final class LittleAEngine {
         self.rawHandle = handle
     }
 
-    deinit {
+    private var isClosed = false
+
+    /// Ends the engine on the calling thread and says what the C ABI answered,
+    /// which is what a `deinit` has no route to do. A handle made on another
+    /// thread is refused there and stays allocated, so this throws with the
+    /// reason and keeps the handle live: the thread that created the engine can
+    /// close it again. Closing an engine that is already closed is harmless.
+    public func close() throws {
+        guard !isClosed else { return }
+        // No probe precedes the free: `littlea_free` takes the handle through the
+        // same table every other call does, so it clears this thread's refusal when
+        // it accepts and records one when it refuses. What is read below is the
+        // answer to this call.
         littlea_free(rawHandle)
+        guard let reason = try Self.lastHandleError() else {
+            isClosed = true
+            return
+        }
+        throw LittleAError.handleRefused(reason)
+    }
+
+    // MARK: - ARCH35 lifecycle methods
+
+    /// Mark the engine as failed with the given error message (ARCH35).
+    /// Transitions the lifecycle controller to Failed state.
+    public func fail(_ error: String) throws {
+        guard !isClosed else { return }
+        error.withCString { ptr in
+            littlea_fail(rawHandle, ptr)
+        }
+    }
+
+    /// Dispose the engine with lifecycle awareness (ARCH35). Transitions
+    /// the controller to Disposed state and frees the engine.
+    public func disposeWithLifecycle() throws {
+        guard !isClosed else { return }
+        littlea_dispose(rawHandle)
+        guard let reason = try Self.lastHandleError() else {
+            isClosed = true
+            return
+        }
+        throw LittleAError.handleRefused(reason)
+    }
+
+    /// Whether the lifecycle controller is in Playing state (ARCH35).
+    public func isLifecyclePlaying() throws -> Bool {
+        guard !isClosed else { return false }
+        return littlea_lifecycle_is_playing(rawHandle) != 0
+    }
+
+    /// Whether the lifecycle controller is in Paused state (ARCH35).
+    public func isLifecyclePaused() throws -> Bool {
+        guard !isClosed else { return false }
+        return littlea_lifecycle_is_paused(rawHandle) != 0
+    }
+
+    /// Whether the lifecycle controller is in Failed state (ARCH35).
+    public func isLifecycleFailed() throws -> Bool {
+        guard !isClosed else { return false }
+        return littlea_lifecycle_is_failed(rawHandle) != 0
+    }
+
+    /// The error message from the lifecycle controller, or nil (ARCH35).
+    public func lifecycleError() throws -> String? {
+        guard !isClosed else { return nil }
+        guard let ptr = littlea_lifecycle_error(rawHandle) else { return nil }
+        return String(cString: ptr)
+    }
+
+    deinit {
+        guard !isClosed else { return }
+        littlea_free(rawHandle)
+        // ARC cannot return a refusal, so the remaining route is to say it: a
+        // release on a thread that did not create the handle leaves the engine
+        // allocated until its own thread ends it. `close()` avoids this.
+        let reason = (try? Self.lastHandleError()) ?? nil
+        if let reason {
+            NSLog("LittleA could not release an engine on this thread: %@", reason)
+        }
     }
 
     public var width: UInt32 { littlea_width(rawHandle) }
     public var height: UInt32 { littlea_height(rawHandle) }
+    /// The loaded scene's authored frames per second. Drive fixed steps at
+    /// this rate unless a build record (the packaged game's `game.json`)
+    /// declares another; a bundle opened from disk has no such record.
+    public var framesPerSecond: Double { Double(littlea_frames_per_second(rawHandle)) }
     public var renderRGBALength: Int { littlea_render_rgba_required_len(rawHandle) }
     public var playhead: Float { littlea_playhead(rawHandle) }
     public var reducedMotionEnabled: Bool { littlea_reduced_motion(rawHandle) == 1 }
@@ -336,6 +597,24 @@ public final class LittleAEngine {
 
     public func tick(deltaSeconds: Float) {
         littlea_tick(rawHandle, deltaSeconds)
+    }
+
+    /// One display frame of a playing scene, `elapsed` seconds after the last.
+    /// The engine turns the time into steps at `framesPerSecond`, or at the
+    /// scene's authored rate when that is nil, and answers how many ran. It
+    /// carries time too short for a step, and cuts a late frame to a quarter
+    /// second and eight steps, so a view holds no clock arithmetic.
+    @discardableResult
+    public func frame(elapsed: Double, framesPerSecond: Double? = nil) -> Int {
+        Int(littlea_frame(rawHandle, elapsed, framesPerSecond ?? 0))
+    }
+
+    /// One display frame of a paused scene. No time passes; the engine settles
+    /// once what an input or a write left waiting, so a trigger fired while
+    /// paused is consumed. Returns whether anything was waiting.
+    @discardableResult
+    public func settle() -> Bool {
+        littlea_settle(rawHandle) == 1
     }
 
     /// Apply local/shared bindings without ticking. Check `lastError()` for
@@ -372,6 +651,78 @@ public final class LittleAEngine {
         littlea_seek(rawHandle, frame)
     }
 
+    /// The rate the scene's time advances at: 1 is the authored speed and 0
+    /// holds the playhead.
+    public var speed: Float { littlea_speed(rawHandle) }
+
+    /// Set the playback rate. The engine ignores a negative or non-finite
+    /// rate and keeps the last one; play backwards with the play mode.
+    public func setSpeed(_ speed: Float) {
+        littlea_set_speed(rawHandle, speed)
+    }
+
+    /// Glide the playhead to `frame` over `duration` seconds along the cubic
+    /// bezier `(x1, y1, x2, y2)` — a blend between two poses rather than a
+    /// cut. Returns false when the control points are not finite, or when the
+    /// engine's handle is refused (freed, or used off its thread). While a
+    /// tween runs it owns the playhead; normal advancing resumes when it lands.
+    @discardableResult
+    public func tweenTo(
+        frame: Float,
+        duration: Float,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float
+    ) -> Bool {
+        littlea_tween_to(rawHandle, frame, duration, x1, y1, x2, y2) == 1
+    }
+
+    /// Whether a playhead tween is in flight.
+    public func isTweening() -> Bool {
+        littlea_is_tweening(rawHandle) == 1
+    }
+
+    /// Abandon any in-flight playhead tween where it currently sits,
+    /// restoring the play state from before the tween.
+    public func cancelTween() {
+        littlea_cancel_tween(rawHandle)
+    }
+
+    /// Number of pending native `Delay` action bodies.
+    public func pendingDelayedActions() -> UInt32 {
+        littlea_pending_delayed_actions(rawHandle)
+    }
+
+    /// Cancel every pending `Delay` body and clear the sticky scheduling
+    /// error, returning how many were dropped. Already-run effects and
+    /// historical `warnings()` are not undone.
+    @discardableResult
+    public func cancelDelayedActions() -> UInt32 {
+        littlea_cancel_delayed_actions(rawHandle)
+    }
+
+    /// The first `Delay` scheduling/execution rejection, sticky until
+    /// `cancelDelayedActions()` or a new engine; reading never clears it.
+    public func delayedActionError() throws -> String? {
+        try readOptionalString(api: "littlea_delayed_action_error") { out, outLen in
+            littlea_delayed_action_error(rawHandle, out, outLen)
+        }
+    }
+
+    /// Whether the loaded scene declares global data models.
+    public func hasGlobalModels() -> Bool {
+        littlea_has_global_models(rawHandle) == 1
+    }
+
+    /// The global-data token `"<scope epoch>:<revision>"`, which changes on
+    /// every global-data write; `nil` when the scene has no global models.
+    public func globalDataToken() throws -> String? {
+        try readOptionalString(api: "littlea_global_data_token") { out, outLen in
+            littlea_global_data_token(rawHandle, out, outLen)
+        }
+    }
+
     public func setReducedMotion(_ reduced: Bool) -> Bool {
         littlea_set_reduced_motion(rawHandle, reduced ? 1 : 0) == 1
     }
@@ -391,15 +742,32 @@ public final class LittleAEngine {
         }
     }
 
+    /// The selected scene's WebFrame projection, already resolved for percent
+    /// dimensions and nested placement by `SceneWebFrame::all_in`.
+    public func webFrames() throws -> [LittleAWebFrame] {
+        guard
+            let json = try readOptionalString(api: "littlea_webframes_json", body: { out, outLen in
+                littlea_webframes_json(rawHandle, out, outLen)
+            })
+        else {
+            throw LittleAError.apiFailure("littlea_webframes_json")
+        }
+        do {
+            return try JSONDecoder().decode([LittleAWebFrame].self, from: Data(json.utf8))
+        } catch {
+            throw LittleAError.apiFailure("littlea_webframes_json returned invalid JSON")
+        }
+    }
+
     public func asset(at index: UInt32) throws -> LittleAAsset? {
         guard
             let name = try readOptionalString(api: "littlea_asset_name", body: { out, outLen in
                 littlea_asset_name(rawHandle, index, out, outLen)
-            }),
-            let kind = LittleAAssetKind(rawValue: littlea_asset_kind(rawHandle, index))
+            })
         else {
             return nil
         }
+        let kind = LittleAAssetKind(ffiValue: littlea_asset_kind(rawHandle, index))
         let resolved = littlea_asset_is_resolved(rawHandle, index)
         return LittleAAsset(name: name, kind: kind, isResolved: resolved == 1)
     }
@@ -452,6 +820,20 @@ public final class LittleAEngine {
         }
     }
 
+    public func loadFont(named name: String, data: Data) -> Bool {
+        Self.withUTF8(name) { nameBytes, nameCount in
+            data.withUnsafeBytes { font in
+                littlea_load_font(
+                    rawHandle,
+                    nameBytes,
+                    nameCount,
+                    font.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    font.count
+                ) == 1
+            }
+        }
+    }
+
     public func prepareVideoFrames(
         width: UInt32,
         height: UInt32,
@@ -459,10 +841,12 @@ public final class LittleAEngine {
         alignX: Float = 0,
         alignY: Float = 0
     ) throws -> [LittleAVideoFrameRequest] {
+        var options = LittleaRenderOptions(width: width, height: height,
+                                           align_x: alignX, align_y: alignY)
         let count = Self.withUTF8(fit.rawValue) { fitBytes, fitCount in
-            littlea_prepare_video_frames(
-                rawHandle, width, height, fitBytes, fitCount, alignX, alignY
-            )
+            withUnsafePointer(to: &options) { optionsPtr in
+                littlea_prepare_video_frames(rawHandle, fitBytes, fitCount, optionsPtr)
+            }
         }
         guard count >= 0 else {
             throw LittleAError.apiFailure("littlea_prepare_video_frames")
@@ -513,6 +897,33 @@ public final class LittleAEngine {
         }
     }
 
+    /// Whether [`renderRGBA()`] would produce a frame the host has not already
+    /// presented. The key covers authored state, draw-table and 3D-world
+    /// revisions, the backdrop, the root transform, the stage size and
+    /// host-supplied images, fonts and video frames.
+    public func needsRender() -> Bool {
+        littlea_needs_render(rawHandle) == 1
+    }
+
+    /// Whether [`renderRGBA(width:height:fit:alignX:alignY:)`] with exactly
+    /// these arguments would produce new bytes, so a display-link host can
+    /// skip rasterizing a scene that has not changed.
+    public func needsRender(
+        width: UInt32,
+        height: UInt32,
+        fit: LittleAFit,
+        alignX: Float = 0,
+        alignY: Float = 0
+    ) -> Bool {
+        var options = LittleaRenderOptions(width: width, height: height,
+                                           align_x: alignX, align_y: alignY)
+        return Self.withUTF8(fit.rawValue) { fitBytes, fitCount in
+            withUnsafePointer(to: &options) { optionsPtr in
+                littlea_needs_render_fit(rawHandle, fitBytes, fitCount, optionsPtr) == 1
+            }
+        }
+    }
+
     public func renderRGBA() -> Data? {
         let len = renderRGBALength
         guard len > 0 else {
@@ -544,22 +955,63 @@ public final class LittleAEngine {
             return nil
         }
         var data = Data(count: len)
+        var options = LittleaRenderOptions(width: width, height: height,
+                                           align_x: alignX, align_y: alignY)
         let ok = data.withUnsafeMutableBytes { rawBuffer in
             Self.withUTF8(fit.rawValue) { fitBytes, fitCount in
-                littlea_render_rgba_fit(
-                    rawHandle,
-                    rawBuffer.bindMemory(to: UInt8.self).baseAddress,
-                    rawBuffer.count,
-                    width,
-                    height,
-                    fitBytes,
-                    fitCount,
-                    alignX,
-                    alignY
-                )
+                withUnsafePointer(to: &options) { optionsPtr in
+                    littlea_render_rgba_fit(
+                        rawHandle,
+                        rawBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        rawBuffer.count,
+                        fitBytes,
+                        fitCount,
+                        optionsPtr
+                    )
+                }
             }
         }
         return ok == 1 ? data : nil
+    }
+
+    /// Rasterize into `buffer`, resizing it only when the frame size changed.
+    /// A display-link host keeps one buffer, so a stream of dirty frames does
+    /// not allocate a fresh whole-frame `Data` per tick.
+    public func renderRGBA(
+        into buffer: inout Data,
+        width: UInt32,
+        height: UInt32,
+        fit: LittleAFit,
+        alignX: Float = 0,
+        alignY: Float = 0
+    ) -> Bool {
+        // The C ABI re-checks the same arithmetic and returns 0 for oversized
+        // surfaces; Swift must reach it without trapping on signed overflow.
+        let (pixels, pixelOverflow) = Int(width).multipliedReportingOverflow(by: Int(height))
+        let (len, byteOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, len > 0 else {
+            return false
+        }
+        if buffer.count != len {
+            buffer = Data(count: len)
+        }
+        var options = LittleaRenderOptions(width: width, height: height,
+                                           align_x: alignX, align_y: alignY)
+        let ok = buffer.withUnsafeMutableBytes { rawBuffer in
+            Self.withUTF8(fit.rawValue) { fitBytes, fitCount in
+                withUnsafePointer(to: &options) { optionsPtr in
+                    littlea_render_rgba_fit(
+                        rawHandle,
+                        rawBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        rawBuffer.count,
+                        fitBytes,
+                        fitCount,
+                        optionsPtr
+                    )
+                }
+            }
+        }
+        return ok == 1
     }
 
     public func pointerDown(x: Float, y: Float) {
@@ -737,6 +1189,7 @@ public final class LittleAEngine {
             case -5: reason = "invalid text or control character"
             case -6: reason = "composition is active"
             case -7: reason = "no active composition"
+            case -8: reason = "the field is behind an open modal"
             default: reason = "invalid argument"
             }
             throw LittleAError.apiFailure("\(api): \(reason)")
@@ -759,6 +1212,98 @@ public final class LittleAEngine {
     public func fireTrigger(name: String) -> Bool {
         Self.withUTF8(name) { bytes, count in
             littlea_fire_trigger(rawHandle, bytes, count) == 1
+        }
+    }
+
+    public func compose(operationsJSON: String) throws -> LittleAComposeResult {
+        let status = Self.withUTF8(operationsJSON) { bytes, count in
+            littlea_compose(rawHandle, bytes, count)
+        }
+        let mapped: LittleAComposeStatus
+        switch status {
+        case 1: mapped = .applied
+        case 0: mapped = .empty
+        case -1: mapped = .malformed
+        case -2: mapped = .unknownNode
+        case -3: mapped = .unknownParent
+        case -4: mapped = .indexOutOfRange
+        case -5: mapped = .conflicting
+        case -6: mapped = .cycle
+        default: throw LittleAError.apiFailure("littlea_compose: status \(status)")
+        }
+        if status >= 0 {
+            return LittleAComposeResult(status: mapped, error: nil)
+        }
+        guard let diagnostic = try Self.readString(api: "littlea_last_compose_error", body: {
+            littlea_last_compose_error($0, $1)
+        }), !diagnostic.isEmpty else {
+            throw LittleAError.apiFailure("Refused composition returned no diagnostic")
+        }
+        return LittleAComposeResult(status: mapped, error: diagnostic)
+    }
+
+    /// Write one typed input of one component instance from scalar JSON, and
+    /// report whether the live value changed. `nil` is the ABI's refusal, whose
+    /// reason `componentError()` keeps. B1: after a composition moves an
+    /// instance, this keyed write is the host's only door to that instance.
+    @discardableResult
+    public func setComponentInput(instance: String, input: String,
+                                  json: String) -> Bool? {
+        let status = Self.withUTF8(instance) { instanceBytes, instanceCount in
+            Self.withUTF8(input) { inputBytes, inputCount in
+                Self.withUTF8(json) { jsonBytes, jsonCount in
+                    littlea_set_component_input_json(rawHandle, instanceBytes, instanceCount,
+                        inputBytes, inputCount, jsonBytes, jsonCount)
+                }
+            }
+        }
+        guard status >= 0 else {
+            return nil
+        }
+        return status == 1
+    }
+
+    /// Read one live typed output of a component instance as scalar JSON, or
+    /// `nil` when the instance or the port is not this scene's.
+    public func componentOutput(instance: String, output: String) throws -> String? {
+        try Self.withUTF8(instance) { instanceBytes, instanceCount in
+            try Self.withUTF8(output) { outputBytes, outputCount in
+                try Self.readString(api: "littlea_component_output_json") { out, outLen in
+                    littlea_component_output_json(rawHandle, instanceBytes, instanceCount,
+                        outputBytes, outputCount, out, outLen)
+                }
+            }
+        }
+    }
+
+    /// Enter one instance's declared local view state; an empty name returns it
+    /// to its base state. Returns whether the state was accepted, including when
+    /// it was already active. `componentError()` keeps why a refusal refused.
+    @discardableResult
+    public func setComponentViewState(instance: String, state: String) -> Bool {
+        Self.withUTF8(instance) { instanceBytes, instanceCount in
+            Self.withUTF8(state) { stateBytes, stateCount in
+                littlea_set_component_view_state(rawHandle, instanceBytes, instanceCount,
+                    stateBytes, stateCount)
+            }
+        } == 1
+    }
+
+    /// The instance's active local view state, `""` for its base state, or
+    /// `nil` when no such instance is installed.
+    public func componentViewState(instance: String) throws -> String? {
+        try Self.withUTF8(instance) { bytes, count in
+            try Self.readString(api: "littlea_component_view_state") { out, outLen in
+                littlea_component_view_state(rawHandle, bytes, count, out, outLen)
+            }
+        }
+    }
+
+    /// Read on the same thread as the failed component call: every component
+    /// operation rewrites this reason, including a length probe.
+    public func componentError() throws -> String? {
+        try Self.readString(api: "littlea_last_component_error") {
+            littlea_last_component_error($0, $1)
         }
     }
 
@@ -798,6 +1343,50 @@ public final class LittleAEngine {
                 properties[key] = value
             }
             return LittleADrainedEvent(name: name, properties: properties)
+        }
+    }
+
+    /// Take the oldest pending playback lifecycle event, or `nil` when the
+    /// queue is empty. The engine reporting on its own playback, as distinct
+    /// from `drainEvents()` (events the content declared). Poll in a loop
+    /// once a frame until it returns `nil`.
+    public func pollPlayerEvent() -> LittleAPlayerEvent? {
+        let value = littlea_poll_player_event(rawHandle)
+        guard value >= 0 else {
+            return nil
+        }
+        return LittleAPlayerEvent(rawValue: value)
+    }
+
+    /// Drain this frame's state-machine observer reports: states entered and
+    /// left, transitions with both ends, consumed triggers, stopped layers,
+    /// completed blends. A consumed trigger leaves no other trace, so this is
+    /// the only way to observe one. Drain once per frame.
+    public func machineReports() throws -> [LittleAMachineReport] {
+        let count = littlea_drain_machine_reports(rawHandle)
+        return try (0..<count).map { index in
+            guard let kind = LittleAMachineReportKind(
+                rawValue: littlea_machine_report_kind(rawHandle, index)
+            ) else {
+                throw LittleAError.apiFailure("littlea_machine_report_kind(\(index))")
+            }
+            let layer = littlea_machine_report_layer(rawHandle, index)
+            let name = try Self.readOffsetString(
+                api: "littlea_machine_report_name",
+                missing: LittleAError.apiFailure("littlea_machine_report_name(\(index))"),
+                { out, outLen in littlea_machine_report_name(rawHandle, index, out, outLen) }
+            ) ?? ""
+            let origin = try Self.readOffsetString(
+                api: "littlea_machine_report_from",
+                missing: nil,
+                { out, outLen in littlea_machine_report_from(rawHandle, index, out, outLen) }
+            )
+            return LittleAMachineReport(
+                kind: kind,
+                layer: layer < 0 ? nil : Int(layer),
+                name: name,
+                origin: origin
+            )
         }
     }
 
@@ -850,10 +1439,76 @@ public final class LittleAEngine {
         return value.isNaN ? nil : value
     }
 
+    /// Whether the loaded scene declares `objects.Camera` and this build
+    /// carries the optional `objects` feature.
+    public func objectsAvailable() -> Bool {
+        littlea_objects_available(rawHandle) == 1
+    }
+
+    /// Offer one upright, tightly packed RGBA frame to the scene's object
+    /// recognizer. `camera` may be empty to mean the scene's own camera. The
+    /// bytes are copied before this returns. Returns false for a refused or
+    /// unavailable seam; the scene's `objects.Status` says why.
+    public func submitObjectFrame(
+        camera: String = "",
+        width: UInt32,
+        height: UInt32,
+        rgba: [UInt8]
+    ) -> Bool {
+        guard width > 0, height > 0,
+              rgba.count == Int(width) * Int(height) * 4 else { return false }
+        return Self.withUTF8(camera) { cameraBytes, cameraCount in
+            rgba.withUnsafeBufferPointer { buffer in
+                littlea_submit_object_frame(
+                    rawHandle, cameraBytes, cameraCount, width, height,
+                    buffer.baseAddress, buffer.count) == 1
+            }
+        }
+    }
+
+    /// Stop accepting frames and clear the scene's detections.
+    public func clearObjectFrame() -> Bool {
+        littlea_clear_object_frame(rawHandle) == 1
+    }
+
+    /// Publish the newest result without advancing the scene. Returns false
+    /// when the seam is refused or absent.
+    public func pollObjects() -> Bool {
+        littlea_poll_objects(rawHandle) == 1
+    }
+
+    /// Worker state: 0 loading, 1 live, 2 failed, -1 absent/refused, -2 no
+    /// `objects` feature in this build.
+    public func objectsStatus() -> Int32 {
+        littlea_objects_status(rawHandle)
+    }
+
     public func dataText(path: String) throws -> String? {
         try Self.withUTF8(path) { bytes, count in
             try readOptionalString(api: "littlea_data_text") { out, outLen in
                 littlea_data_text(rawHandle, bytes, count, out, outLen)
+            }
+        }
+    }
+
+    public func setDataImage(path: String, value: String) -> Bool {
+        Self.withUTF8(path) { pathBytes, pathCount in
+            Self.withUTF8(value) { valueBytes, valueCount in
+                littlea_set_data_image(rawHandle, pathBytes, pathCount, valueBytes, valueCount) == 1
+            }
+        }
+    }
+
+    public func fireDataTrigger(path: String) -> Bool {
+        Self.withUTF8(path) { bytes, count in
+            littlea_fire_data_trigger(rawHandle, bytes, count) == 1
+        }
+    }
+
+    public func dataImage(path: String) throws -> String? {
+        try Self.withUTF8(path) { bytes, count in
+            try readOptionalString(api: "littlea_data_image") { out, outLen in
+                littlea_data_image(rawHandle, bytes, count, out, outLen)
             }
         }
     }
@@ -881,12 +1536,17 @@ public final class LittleAEngine {
             guard
                 let path = try readOptionalString(api: "littlea_data_path_name", body: { out, outLen in
                     littlea_data_path_name(rawHandle, index, out, outLen)
-                }),
-                let kind = LittleADataKind(rawValue: littlea_data_path_kind(rawHandle, index))
+                })
             else {
                 throw LittleAError.apiFailure("data path enumeration failed at index \(index)")
             }
-            return LittleADataPath(path: path, kind: kind)
+            // An unknown kind enumerates as `.unknown` rather than throwing:
+            // one path a newer engine added must not make every declared path
+            // unreadable to an older host (CQ82).
+            return LittleADataPath(
+                path: path,
+                kind: LittleADataKind(ffiValue: littlea_data_path_kind(rawHandle, index))
+            )
         }
         cachedDataKinds = Dictionary(uniqueKeysWithValues: paths.map { ($0.path, $0.kind) })
         return paths
@@ -949,26 +1609,74 @@ public final class LittleAEngine {
             }
             let text = try readSemanticText(at: index)
             let state = try readSemanticState(at: index)
+            let choiceLabels = try readChoiceLabels(at: index, state: state)
             let bounds = try readSemanticBounds(at: index)
             return LittleASemanticNode(handle: handle, role: role, label: label, text: text,
-                                       state: state, bounds: bounds)
+                                       state: state, choiceLabels: choiceLabels, bounds: bounds)
         }
     }
 
     public func semanticAction(handle: UInt32, action: LittleASemanticAction) throws {
-        let operation: UInt32
-        let value: Double
-        switch action {
-        case .focus: (operation, value) = (UInt32(LITTLEA_ACTION_FOCUS), 0)
-        case .activate: (operation, value) = (UInt32(LITTLEA_ACTION_ACTIVATE), 0)
-        case .increment: (operation, value) = (UInt32(LITTLEA_ACTION_INCREMENT), 0)
-        case .decrement: (operation, value) = (UInt32(LITTLEA_ACTION_DECREMENT), 0)
-        case .setValue(let number): (operation, value) = (UInt32(LITTLEA_ACTION_SET_VALUE), Double(number))
-        case .selectIndex(let index): (operation, value) = (UInt32(LITTLEA_ACTION_SELECT_INDEX), Double(index))
-        }
-        let status = littlea_semantic_action(rawHandle, handle, operation, value)
+        let status = applySemanticAction(handle: handle, action: action)
         guard status == 1 else {
             throw LittleAError.apiFailure("littlea_semantic_action(\(handle)): status \(status)")
+        }
+    }
+
+    /// Whether the scene took the gesture. The engine's `status -2` is its answer
+    /// to a reader who reached the end of a pane or pressed Escape with no dialog
+    /// open, so it comes back as `false` rather than an error a host has to catch;
+    /// a bad operand (-1) and halted script input (0) are the caller's problem and
+    /// still throw.
+    public func trySemanticAction(handle: UInt32, action: LittleASemanticAction) throws -> Bool {
+        let status = applySemanticAction(handle: handle, action: action)
+        guard status == 1 || status == -2 else {
+            throw LittleAError.apiFailure("littlea_semantic_action(\(handle)): status \(status)")
+        }
+        return status == 1
+    }
+
+    private func applySemanticAction(handle: UInt32, action: LittleASemanticAction) -> Int32 {
+        let (operation, value) = Self.semanticOperation(action)
+        return littlea_semantic_action(rawHandle, handle, operation, value)
+    }
+
+    private static func semanticOperation(_ action: LittleASemanticAction) -> (UInt32, Double) {
+        switch action {
+        case .focus: return (UInt32(LITTLEA_ACTION_FOCUS), 0)
+        case .activate: return (UInt32(LITTLEA_ACTION_ACTIVATE), 0)
+        case .increment: return (UInt32(LITTLEA_ACTION_INCREMENT), 0)
+        case .decrement: return (UInt32(LITTLEA_ACTION_DECREMENT), 0)
+        case .setValue(let number): return (UInt32(LITTLEA_ACTION_SET_VALUE), Double(number))
+        case .selectIndex(let index): return (UInt32(LITTLEA_ACTION_SELECT_INDEX), Double(index))
+        case .dismiss: return (UInt32(LITTLEA_ACTION_DISMISS), 0)
+        case .scroll(let direction, let distance):
+            return (UInt32(Self.scrollOperation(direction)), Double(distance))
+        }
+    }
+
+    private static func scrollOperation(_ direction: LittleAScrollDirection) -> Int32 {
+        switch direction {
+        case .up: return LITTLEA_ACTION_SCROLL_UP
+        case .down: return LITTLEA_ACTION_SCROLL_DOWN
+        case .left: return LITTLEA_ACTION_SCROLL_LEFT
+        case .right: return LITTLEA_ACTION_SCROLL_RIGHT
+        }
+    }
+
+    /// Dictate a whole value into the text field `handle`, whether or not it
+    /// holds the scene's text focus. This is the door a host-native overlay, a
+    /// dictation commit and `ACTION_SET_TEXT` use: one string in, one binding
+    /// write, one change event and one undo record out. It is a separate method
+    /// rather than a case of [`LittleASemanticAction`] because that gesture
+    /// vocabulary crosses the ABI as a number, and a string has no operand slot.
+    public func semanticSetText(handle: UInt32, text: String) throws {
+        let bytes = Array(text.utf8)
+        let status = bytes.withUnsafeBufferPointer { buffer in
+            littlea_semantic_set_text(rawHandle, handle, buffer.baseAddress, buffer.count)
+        }
+        guard status == 1 else {
+            throw LittleAError.apiFailure("littlea_semantic_set_text(\(handle)): status \(status)")
         }
     }
 
@@ -998,8 +1706,24 @@ public final class LittleAEngine {
             return .text
         case LITTLEA_STATE_CHOICE:
             return .choice(selected: Int(values[0]), count: Int(values[1]), expanded: values[2] != 0)
+        case LITTLEA_STATE_SCROLL:
+            return .scroll(vertical: values[0] != 0, horizontal: values[1] != 0)
         default:
             throw LittleAError.apiFailure("littlea_semantics_state(\(index)) returned \(kind)")
+        }
+    }
+
+    /// One caption per option of a choice element, read from the same
+    /// snapshot as its state, so the count and the captions always agree.
+    private func readChoiceLabels(at index: UInt32, state: LittleASemanticState) throws -> [String] {
+        guard case .choice(_, let count, _) = state, count > 0 else { return [] }
+        return try (0..<UInt32(count)).map { choice in
+            guard let caption = try readOptionalString(api: "littlea_semantics_choice_label", body: { out, outLen in
+                littlea_semantics_choice_label(rawHandle, index, choice, out, outLen)
+            }) else {
+                throw LittleAError.apiFailure("littlea_semantics_choice_label(\(index), \(choice))")
+            }
+            return caption
         }
     }
 
@@ -1044,6 +1768,35 @@ public final class LittleAEngine {
         }
         guard written == len else {
             throw LittleAError.shortRead(api: api, expected: Int(len), actual: Int(written))
+        }
+        guard let string = String(bytes: buffer, encoding: .utf8) else {
+            throw LittleAError.invalidUTF8(api)
+        }
+        return string
+    }
+
+    /// Read a copy-out string whose C accessor returns `ptrdiff_t`: a -1
+    /// length means "no such string". Pass `missing` to throw in that case
+    /// (an out-of-range index), or `nil` to answer `nil` (a field the report
+    /// kind legitimately does not have).
+    fileprivate static func readOffsetString(
+        api: String,
+        missing: Error?,
+        _ body: (UnsafeMutablePointer<UInt8>?, Int) -> Int
+    ) throws -> String? {
+        let len = body(nil, 0)
+        guard len >= 0 else {
+            if let missing {
+                throw missing
+            }
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: len)
+        let written = buffer.withUnsafeMutableBufferPointer { ptr in
+            body(ptr.baseAddress, ptr.count)
+        }
+        guard written == len else {
+            throw LittleAError.shortRead(api: api, expected: len, actual: written)
         }
         guard let string = String(bytes: buffer, encoding: .utf8) else {
             throw LittleAError.invalidUTF8(api)

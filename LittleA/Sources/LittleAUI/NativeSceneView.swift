@@ -50,8 +50,7 @@ final class NativeSceneView: UIView {
               let image = CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8,
                                   bitsPerPixel: 32, bytesPerRow: Int(width) * 4,
                                   space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue
-                                      | CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  bitmapInfo: littleAFrameBitmapInfo,
                                   provider: provider, decode: nil, shouldInterpolate: true,
                                   intent: .defaultIntent) else {
             throw LittleAError.apiFailure("Cannot create native scene image")
@@ -211,10 +210,24 @@ final class NativeSceneView: UIView {
     }
 
     override func accessibilityPerformEscape() -> Bool {
-        guard isEditingText else { return false }
-        releaseInput()
-        onInteraction?()
-        return true
+        if isEditingText {
+            releaseInput()
+            onInteraction?()
+            return true
+        }
+        return dismissTopmostDialog()
+    }
+
+    /// VoiceOver's two-finger double-tap means "get me out of here", and on a
+    /// LittleA scene the thing that can be exited is an open dialog. The engine
+    /// returns the focus the dialog took when it opened, so nothing here has to
+    /// remember what came before it.
+    private func dismissTopmostDialog() -> Bool {
+        guard inputEnabled, let engine else { return false }
+        guard let dialog = try? engine.semanticNodes().first(where: { $0.role == .dialog }) else {
+            return false
+        }
+        return perform(.dismiss, handle: dialog.handle, engine: engine)
     }
 
     fileprivate func perform(_ action: LittleASemanticAction, handle: UInt32,
@@ -263,6 +276,8 @@ final class NativeSceneView: UIView {
             element.accessibilityValue = node.text
             element.accessibilityFrameInContainerSpace = viewport.viewRect(node.bounds)
             element.accessibilityTraits = []
+            element.scrollsVertically = false
+            element.scrollsHorizontally = false
             switch node.role {
             case .button, .checkbox, .radio, .comboBox:
                 element.accessibilityTraits = .button
@@ -277,12 +292,31 @@ final class NativeSceneView: UIView {
                 element.accessibilityValue = String(value)
                 if min < max { element.accessibilityTraits.insert(.adjustable) }
             case .choice(let selected, let count, _):
+                // Name the selected option ahead of its position; the index
+                // alone is all a reader had before captions crossed the ABI.
+                let position = "\(selected + 1) / \(count)"
+                let caption = node.choiceLabels.indices.contains(selected) ? node.choiceLabels[selected] : ""
                 element.accessibilityValue = selected < 0
                     ? NSLocalizedString("No selection", comment: "Unselected LittleA choice control")
-                    : "\(selected + 1) / \(count)"
+                    : caption.isEmpty ? position : "\(caption), \(position)"
                 if count > 0 { element.accessibilityTraits.insert(.adjustable) }
+            case .scroll(let vertical, let horizontal):
+                element.scrollsVertically = vertical
+                element.scrollsHorizontally = horizontal
             default: break
             }
+            // `Close` in the VoiceOver rotor, offered only where the engine will
+            // answer a dismissal. An action that reports success over a dialog
+            // still on screen leaves the reader inside a modal they were told
+            // they had left.
+            element.accessibilityCustomActions = node.role == .dialog
+                ? [UIAccessibilityCustomAction(
+                    name: NSLocalizedString("Close", comment: "Dismiss a LittleA dialog"),
+                    actionHandler: { [weak self, weak engine] _ in
+                        guard let self, let engine else { return false }
+                        return self.perform(.dismiss, handle: node.handle, engine: engine)
+                    })]
+                : nil
             return element
         }
         semanticElements = current
@@ -294,6 +328,12 @@ private final class SceneAccessibilityElement: UIAccessibilityElement {
     weak var engine: LittleAEngine?
     var handle: UInt32 = 0
     var role: LittleASemanticRole = .group
+    /// The axes a scroll area announced. VoiceOver offers every three-finger
+    /// swipe to every element, so the pane has to know which ones it can honour
+    /// before the gesture arrives: answering `true` and then refusing moves the
+    /// reader's place in the content without moving the content.
+    var scrollsVertically = false
+    var scrollsHorizontally = false
 
     override func accessibilityActivate() -> Bool {
         switch role {
@@ -312,6 +352,37 @@ private final class SceneAccessibilityElement: UIAccessibilityElement {
 
     override func accessibilityDecrement() {
         if accessibilityTraits.contains(.adjustable) { _ = perform(.decrement) }
+    }
+
+    /// The three-finger swipe. A pane that cannot go this way answers `false`,
+    /// which lets UIKit pass the swipe up rather than announce a scroll that
+    /// did not happen.
+    override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        guard let action = Self.scrollAction(direction, vertical: scrollsVertically,
+                                             horizontal: scrollsHorizontally) else { return false }
+        guard perform(action) else { return false }
+        UIAccessibility.post(notification: .pageScrolled, argument: self)
+        return true
+    }
+
+    static func scrollAction(_ direction: UIAccessibilityScrollDirection, vertical: Bool,
+                             horizontal: Bool) -> LittleASemanticAction? {
+        // UIKit names the swipe; whether the pane can go that way is the
+        // announcement's business, so the rule lives with the ABI it feeds.
+        let movement: LittleAScrollDirection?
+        switch direction {
+        case .up: movement = .up
+        case .down: movement = .down
+        case .left: movement = .left
+        case .right: movement = .right
+        case .next: movement = .readingOrder(forward: true, vertical: vertical, horizontal: horizontal)
+        case .previous: movement = .readingOrder(forward: false, vertical: vertical, horizontal: horizontal)
+        default: movement = nil
+        }
+        guard let movement, movement.isScrollable(vertical: vertical, horizontal: horizontal) else {
+            return nil
+        }
+        return .scroll(movement, 0)
     }
 
     private func perform(_ action: LittleASemanticAction) -> Bool {

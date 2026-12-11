@@ -230,7 +230,13 @@ final class NativeMedia {
         }
     }
 
-    func prepareVideoFrames(width: UInt32, height: UInt32) async throws {
+    /// Prepares the scene's video frames for the frame the engine is on.
+    ///
+    /// Pinned to the main actor because the engine handle belongs to the thread
+    /// that loaded the scene: an unisolated `async` method would run on the
+    /// concurrent executor, and every call it made there is refused as
+    /// off-thread, so no scene could load at all.
+    @MainActor func prepareVideoFrames(width: UInt32, height: UInt32) async throws {
         guard !disposed else { throw MediaError(message: "The media host is disposed.") }
         let requests = try engine.prepareVideoFrames(width: width, height: height, fit: .contain)
         var audible = Set<UInt32>()
@@ -492,7 +498,10 @@ final class NativeMedia {
         return data
     }
 
-    private func videoAsset(source: String) async throws -> VideoAsset {
+    /// Reads and opens a scene's video. Main-actor isolated like its caller:
+    /// the bytes come out of the engine, whose handle belongs to that thread,
+    /// and only `asset.load` leaves it while it waits.
+    @MainActor private func videoAsset(source: String) async throws -> VideoAsset {
         guard !disposed else { throw MediaError(message: "The media host is disposed.") }
         if let cached = videoAssets[source] { return cached }
         let data = try assetData(source)

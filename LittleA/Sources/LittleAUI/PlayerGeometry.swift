@@ -31,10 +31,13 @@ struct PlayerViewport {
     }
 }
 
+/// When the view last drew, so each repaint can tell the engine how long it has
+/// been. The engine turns that time into steps (`LittleAEngine.frame`): it
+/// carries what is too short for one and cuts a late repaint short, so nothing
+/// here does arithmetic on frames.
 struct PlayerClock {
     let fps: Double
     private var previous: Double?
-    private var remainder = 0.0
 
     init(fps: Double) {
         precondition(fps.isFinite && fps > 0)
@@ -43,16 +46,25 @@ struct PlayerClock {
 
     mutating func reset() {
         previous = nil
-        remainder = 0
     }
 
-    mutating func steps(at timestamp: Double) -> Int {
+    /// Seconds since the last repaint. The first repaint after a reset has
+    /// none, so time spent paused or in the background is not played back.
+    mutating func elapsed(at timestamp: Double) -> Double {
         defer { previous = timestamp }
         guard let previous else { return 0 }
-        remainder += min(max(timestamp - previous, 0), 0.25)
-        let available = floor(remainder * fps + 1e-9)
-        let count = Int(min(available, 8))
-        remainder = available > 8 ? 0 : max(0, remainder - Double(count) / fps)
-        return count
+        return max(timestamp - previous, 0)
     }
+}
+
+/// The fixed step rate to drive a loaded scene at.
+///
+/// A packaged game passes the rate its build record (`game.json`) declares.
+/// An imported `.lab` has no record next to it, so `nil` inherits the loaded
+/// scene's authored rate instead of assuming 60 and playing scripts and media
+/// cues at the wrong speed. Returns nil when the chosen rate falls outside
+/// what `PlayerClock` accepts.
+func playbackFramesPerSecond(override: Double?, authored: Double) -> Double? {
+    let rate = override ?? authored
+    return rate.isFinite && (1...240).contains(rate) ? rate : nil
 }

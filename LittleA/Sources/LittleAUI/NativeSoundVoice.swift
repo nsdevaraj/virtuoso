@@ -1,4 +1,7 @@
 import AVFoundation
+// `UnsafeMutableAudioBufferListPointer` lives here. AVFoundation re-exports it
+// on iOS but not on Mac Catalyst, so the view's sound voices name it directly.
+import CoreAudio
 
 final class NativeSoundVoice {
     let clip: String

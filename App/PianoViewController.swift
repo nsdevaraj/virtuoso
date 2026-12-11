@@ -34,11 +34,11 @@ final class PianoViewController: UIViewController, UIDocumentPickerDelegate {
         view.addSubview(openButton)
         NSLayoutConstraint.activate([
             openButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
-            openButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+            openButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
             openButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             piano.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             piano.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            piano.topAnchor.constraint(equalTo: openButton.bottomAnchor, constant: 4),
+            piano.topAnchor.constraint(equalTo: safe.topAnchor),
             piano.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
         ])
         errorLabel.numberOfLines = 0

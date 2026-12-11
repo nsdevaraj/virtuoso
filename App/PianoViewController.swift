@@ -100,6 +100,18 @@ final class PianoViewController: UIViewController, UIDocumentPickerDelegate {
 
     @objc private func openLab() {
         guard !isLoading, !isPickingFile else { return }
+        let menu = UIAlertController(title: "Open .lab", message: nil, preferredStyle: .actionSheet)
+        menu.addAction(UIAlertAction(title: "Choose File", style: .default) { [weak self] _ in
+            self?.chooseLabFile()
+        })
+        menu.addAction(UIAlertAction(title: "Enter Web URL", style: .default) { [weak self] _ in
+            self?.enterLabURL()
+        })
+        menu.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(menu, animated: true)
+    }
+
+    private func chooseLabFile() {
         wasPlayingBeforePicker = piano.isPlaying
         isPickingFile = true
         pause()
@@ -111,6 +123,31 @@ final class PianoViewController: UIViewController, UIDocumentPickerDelegate {
         picker.delegate = self
         picker.modalPresentationStyle = .fullScreen
         present(picker, animated: true)
+    }
+
+    private func enterLabURL() {
+        let alert = UIAlertController(title: "Open Web .lab", message: "Enter an HTTP or HTTPS URL.", preferredStyle: .alert)
+        alert.addTextField { textField in
+            textField.placeholder = "https://example.com/game.lab"
+            textField.keyboardType = .URL
+            textField.autocapitalizationType = .none
+            textField.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Open", style: .default) { [weak self, weak alert] _ in
+            let text = alert?.textFields?.first?.text?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let url = URL(string: text),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host != nil,
+                  url.pathExtension.lowercased() == "lab" else {
+                self?.showError(LittleAError.apiFailure("Enter a valid HTTP or HTTPS URL ending in .lab."))
+                return
+            }
+            self?.loadScene(from: url)
+        })
+        present(alert, animated: true)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -144,25 +181,34 @@ final class PianoViewController: UIViewController, UIDocumentPickerDelegate {
                 resumeButton.isHidden = piano.isPlaying || failed || piano.engine == nil
             }
             do {
-                let source: URL
                 let fps: Double?
+                let bundleData: Data
                 if let selectedURL {
                     guard selectedURL.pathExtension.lowercased() == "lab" else {
                         throw LittleAError.apiFailure("Choose a .lab file.")
                     }
-                    source = selectedURL
                     fps = nil
+                    if let scheme = selectedURL.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                        let (data, response) = try await URLSession.shared.data(from: selectedURL)
+                        guard let httpResponse = response as? HTTPURLResponse,
+                              (200...299).contains(httpResponse.statusCode) else {
+                            throw LittleAError.apiFailure("Could not download the .lab file.")
+                        }
+                        bundleData = data
+                    } else {
+                        let accessing = selectedURL.startAccessingSecurityScopedResource()
+                        defer { if accessing { selectedURL.stopAccessingSecurityScopedResource() } }
+                        bundleData = try Data(contentsOf: selectedURL, options: .mappedIfSafe)
+                    }
                 } else {
                     guard let lab = Bundle.main.url(forResource: "game", withExtension: "lab", subdirectory: "Game"),
                           let config = Bundle.main.url(forResource: "game", withExtension: "json", subdirectory: "Game") else {
                         throw LittleAError.apiFailure("The piano bundle is missing. Re-export the iOS app.")
                     }
-                    source = lab
                     fps = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: config)).fps
+                    bundleData = try Data(contentsOf: lab, options: .mappedIfSafe)
                 }
-                let accessing = source.startAccessingSecurityScopedResource()
-                defer { if accessing { source.stopAccessingSecurityScopedResource() } }
-                try await piano.load(bundleData: Data(contentsOf: source, options: .mappedIfSafe), framesPerSecond: fps)
+                try await piano.load(bundleData: bundleData, framesPerSecond: fps)
                 failed = false
                 if view.window != nil && UIApplication.shared.applicationState == .active { resume() }
             } catch { showError(error) }
